@@ -286,5 +286,5 @@ pub(super) fn render(
         "render backend=metal {w}x{h} spp={spp} bounces={} tris={n} lights={nlights} device=\"{}\" as={:.3}ms trace={:.3}ms finish={:.3}ms",
         ctx.bounces, text(&timing.name), timing.build_ms, timing.trace_ms, timing.finish_ms
     );
-    Ok(Image { w, h, rgb, stats })
+    Ok(Image { w, h, rgb, a: Vec::new(), stats })
 }

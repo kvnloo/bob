@@ -71,7 +71,8 @@
          }
 --- render.rs
 +++ render.rs
-@@ -8,4 +8,7 @@
+@@ -7,6 +7,9 @@
+ use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
  use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
  use crate::export::shade;
 +
@@ -79,14 +80,18 @@
 +pub use gpu::device;
  use crate::lang::*;
  use crate::math::*;
-@@ -2043,5 +2046,5 @@
+ use crate::mesh::*;
+@@ -2048,7 +2051,7 @@
+ 
  /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
  /// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
 -pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
 +pub fn render<C: Fn() -> Real>(sc: &Scene, parts: &Vec<&Mesh>, metal: bool, clock: C) -> Result<Image, String> {
      let rs = &sc.render;
      let w = if rs.width < 8 { 8 } else { rs.width };
-@@ -2108,4 +2111,7 @@
+     let h = if rs.height < 8 { 8 } else { rs.height };
+@@ -2113,6 +2116,9 @@
+         }
          mats.push(mt);
          let (plo, phi) = m.bbox();
 +        if metal {
@@ -94,7 +99,9 @@
 +        }
          tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
          let mut k = 0;
-@@ -2127,5 +2133,10 @@
+         while k.plus(2) < sh.idx.len() {
+@@ -2132,7 +2138,12 @@
+         hi = V3::splat(rl(1.0));
      }
      let ntris = tris.len();
 -    let bvh = Bvh::build(tris, attrs);
@@ -105,31 +112,40 @@
 +        Bvh::build(tris, attrs)
 +    };
      let t_bvh = clock() - t_start;
-     let ground = if rs.ground {
-@@ -2188,4 +2199,10 @@
+     let ground = if rs.ground && !rs.transparent {
+         mats.push(rs.ground_mat.clone());
+@@ -2193,6 +2204,15 @@
+         k += 1;
      }
      let spp = if rs.spp < 1 { 1 } else { rs.spp };
 +    let exp = (2.0f64).powf(rs.exposure.get());
 +    // Bloom: auto turns on at night (a dark world with no sun).
 +    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
 +    if metal {
++        if rs.transparent {
++            return Err(String::from("render(transparent=true) is not supported on Metal; use --cpu"));
++        }
 +        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
 +    }
      let threads = if rs.threads > 0 { rs.threads } else { 1 };
      let aspect = rl(w.f64()) / h.f64();
-@@ -2222,7 +2239,4 @@
+     // Render rows interleaved across threads.
+@@ -2229,9 +2249,6 @@
+         color = denoise(&color, &alb, &nrm, &var, w, h, threads);
      }
      let t_dn = clock() - t_start;
 -    let exp = (2.0f64).powf(rs.exposure.get());
 -    // Bloom: auto turns on at night (a dark world with no sun).
 -    let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
-     if bl > rl(0.0) {
+     // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
+     if bl > rl(0.0) && !rs.transparent {
          color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0) / exp);
-@@ -2243,6 +2257,6 @@
+@@ -2252,7 +2269,7 @@
      }
      let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
--    Image { w, h, rgb, stats }
-+    Ok(Image { w, h, rgb, stats: cat!(stats, " backend=cpu") })
+     let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize().min(255) as u8).collect() } else { Vec::new() };
+-    Image { w, h, rgb, a, stats }
++    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })
  }
  
  /// Tone curve `tm` (the place of its name in `render(tonemap=)`'s list) at linear value v; `agx`
