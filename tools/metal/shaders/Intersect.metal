@@ -111,7 +111,8 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
         if (alpha >= 1.0f && tm <= 0.0f) return 0.0f;
         float c = dot(geometric_normal(sc, tri), d);
         float ior = max(1.0001f, m.pbr.w);
-        float fr = fresnel_dielectric(abs(c), c < 0.0f ? ior : 1.0f / ior);
+        // Match pass_through: for an absorbing medium, use the outside angle on exit too.
+        float fr = fresnel_dielectric(abs(c), (c < 0.0f || m.finish.w > 0.0f) ? ior : 1.0f / ior);
         float3 tint = 1.0f;
         if (m.finish.w > 0.0f) {
             if (c >= 0.0f) tint = pow(max(m.color.xyz, 1e-4f), float3(h.distance / m.finish.w));

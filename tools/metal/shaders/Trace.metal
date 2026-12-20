@@ -238,6 +238,8 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                     d = reflected;
                 } else {
                     if (dot(transmitted,s.ng) >= 0.0f) break;
+                    // Match render.rt: radiance scales by (n_i / n_t)^2 on transmission only.
+                    beta *= k*k;
                     extinction = 0.0f;
                     if (s.front) {
                         if (raw.finish.w > 0.0f) extinction = -log(max(raw.color.xyz,1e-4f)) / raw.finish.w;
