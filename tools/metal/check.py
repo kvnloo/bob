@@ -118,6 +118,19 @@ def main():
         render(layers, "gpu", "64x64", 4)
         row = rgb(tmp / "gpu.png", "64x64")[32*64*3:33*64*3]
         check(min(row[12*3:20*3]) > 120 and max(row[44*3:52*3]) < 10, "shadow after 64 crossings")
+        # Transparent backgrounds (unlike transparent shadows) need CPU coverage.
+        scene = """item = box(1)
+camera((0,-3,1),(0,0,0),fov=40)
+render(transparent=true, size=(65,47), spp=4)
+"""
+        for mode in ("cpu", "gpu"):
+            path = tmp / f"alpha-{mode}.png"
+            result, _ = invoke("render", f"--{mode}", "--out", path, "-", script=scene)
+            check("backend=cpu" in result["render"].split(), result["render"])
+        data = (tmp / "alpha-gpu.png").read_bytes()
+        check(data == (tmp / "alpha-cpu.png").read_bytes(), "transparent fallback differs from CPU")
+        _, _, channels, _, rows = png_read(data)
+        check(channels == 4 and {0, 255} <= set(b"".join(rows)[3::4]), "missing alpha coverage")
         render("examples/animation.pipe", "gpu", "137x83", 4, frames=3)
         frames = sorted(tmp.glob("gpu*.png"))
         check(frames == [tmp / f"gpu_{i:04d}.png" for i in range(3)], "wrong frame names")
@@ -176,6 +189,9 @@ render(size=(96,64), spp=4, frames=4, fps=12)
                     # 7b02f83 splits non-planar quads along the shorter diagonal. Use the volume
                     # measured with Linux 0.1.10.
                     ref = {**ref, "volume": 0.5683540789406215}
+                if name == "subdiv_mug" and report["machine"]["bob_version"] == "bob 0.1.7":
+                    # f65f48f moved the handle into the cup. The old fixture had two shells.
+                    ref = {**ref, "components": 1, "genus": 1, "volume": 0.689454557837695}
                 parts = invoke("eval", f"bench/tasks/{name}.pipe")[0]["parts"]
                 p = parts[t["part"]]
                 for field in ("watertight", "components", "genus"):
