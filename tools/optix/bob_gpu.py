@@ -5,6 +5,7 @@ import ctypes as C
 import json
 import re
 import sys
+import time
 from functools import partial
 from pathlib import Path
 
@@ -157,35 +158,187 @@ def frame_options(cfg, args):
     return w, h, spp, depth, denoise
 
 
-def run(args):
-    if not 0 <= args.device <= 0x7FFFFFFF:
-        raise ValueError("Expected a nonnegative CUDA device index up to 2147483647")
-    output = args.out.absolute()
-    if args.command == "eval":
-        return export_model(args.script, output, args.device)
+class Pool:
+    """One OptiX session shared by at most max_jobs consecutive jobs.
+
+    Only the CUDA context, OptiX pipeline and denoiser persist. Scenes, geometry
+    and images are rebuilt for every frame. The session closes when the job
+    budget is spent, the device changes, or a GPU error occurs.
+    """
+
+    def __init__(self, max_jobs=1):
+        self.max_jobs = max_jobs
+        self.renderer = None
+        self.handle = C.c_void_p()
+        self.device = None
+        self.jobs = 0
+        self.opens = 0
+
+    def begin(self, device):
+        """Start a job and report whether it inherits an open session."""
+        if self.handle.value and device != self.device:
+            self.close()
+        self.device = device
+        self.jobs += 1
+        return bool(self.handle.value)
+
+    def trace(self, data, *options):
+        if self.renderer is None:
+            self.renderer = load_renderer()
+        was_open = bool(self.handle.value)
+        try:
+            return trace(data, *options, self.device, self.renderer, self.handle)
+        except RuntimeError:
+            # A failed launch may leave the session half-built. Start clean.
+            self.close(quiet=True)
+            raise
+        finally:
+            self.opens += bool(self.handle.value) and not was_open
+
+    def end(self):
+        if self.jobs >= self.max_jobs:
+            self.close()
+
+    def close(self, quiet=False):
+        self.jobs = 0
+        if self.renderer and self.renderer[2](C.byref(self.handle)) and not quiet:
+            raise RuntimeError("Cannot close the OptiX session")
+
+
+def render_job(args, pool):
     if args.size and not re.fullmatch(r"\d+[xX]\d+", args.size):
         raise ValueError("Use --size WIDTHxHEIGHT")
 
     from animation import render_animation
 
-    session = C.c_void_p()
-    renderer = None
-
     def frame(data):
-        nonlocal renderer
-        options = frame_options(data["render"], args)
-        if renderer is None:
-            renderer = load_renderer()
-        return trace(data, *options, args.device, renderer, session)
+        return pool.trace(data, *frame_options(data["render"], args))
 
+    reader = partial(scene_for_render, device=args.device, require_model=args.gpu_model)
+    return render_animation(
+        args.script,
+        args.out.absolute(),
+        frame,
+        frames=args.frames,
+        fps=args.fps,
+        scene_reader=reader,
+    )
+
+
+def run(args):
+    if not 0 <= args.device <= 0x7FFFFFFF:
+        raise ValueError("Expected a nonnegative CUDA device index up to 2147483647")
+    if args.command == "eval":
+        return export_model(args.script, args.out.absolute(), args.device)
+    pool = Pool()
+    pool.begin(args.device)
     try:
-        reader = partial(scene_for_render, device=args.device, require_model=args.gpu_model)
-        return render_animation(
-            args.script, output, frame, frames=args.frames, fps=args.fps, scene_reader=reader
-        )
-    finally:
-        if renderer and renderer[2](C.byref(session)) and sys.exc_info()[0] is None:
-            raise RuntimeError("Cannot close the OptiX session")
+        report = render_job(args, pool)
+    except BaseException:
+        pool.close(quiet=True)
+        raise
+    pool.close()
+    return report
+
+
+JOB_KEYS = {
+    "script": str,
+    "out": str,
+    "size": str,
+    "spp": int,
+    "frames": int,
+    "fps": int,
+    "no_denoise": bool,
+    "gpu_model": bool,
+    "device": int,
+}
+
+
+def read_jobs(source, args):
+    """Parse and validate every job before any of them runs."""
+    text = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
+    jobs, outputs = [], set()
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f"jobs line {number}: invalid JSON") from exc
+        if not isinstance(item, dict) or not {"script", "out"} <= item.keys():
+            raise ValueError(f"jobs line {number}: expected an object with script and out")
+        for key, value in item.items():
+            kind = JOB_KEYS.get(key)
+            if kind is None or type(value) is not kind:
+                raise ValueError(f"jobs line {number}: bad or unknown key {key!r}")
+        job = argparse.Namespace(**{**vars(args), **item})
+        job.script, job.out = Path(item["script"]), Path(item["out"])
+        if not 0 <= job.device <= 0x7FFFFFFF:
+            raise ValueError(f"jobs line {number}: expected a nonnegative CUDA device index")
+        key = job.out.absolute()
+        if key in outputs:
+            raise ValueError(f"jobs line {number}: output {item['out']} repeats an earlier job")
+        outputs.add(key)
+        jobs.append(job)
+    if not jobs:
+        raise ValueError("The jobs file is empty")
+    return jobs
+
+
+JOB_ERRORS = (
+    ImportError,
+    ValueError,
+    TypeError,
+    RuntimeError,
+    OSError,
+    ArithmeticError,
+    MemoryError,
+    LookupError,
+    AttributeError,
+)
+
+
+def run_jobs(args, emit):
+    """Run independent jobs in order on one pool. A failed job never stops the rest."""
+    start = time.perf_counter()
+    jobs = read_jobs(args.jobs, args)
+    pool, failed, fatal = Pool(max(args.reuse_session, 1)), 0, False
+    native = hasattr(sys, "_bob_gpu_handle")
+    for index, job in enumerate(jobs):
+        try:
+            reused = pool.begin(job.device)
+            report = render_job(job, pool)
+            report.update(
+                native=native, job=index, script=str(job.script), session={"reused": reused}
+            )
+        except JOB_ERRORS as err:
+            report = {"ok": False, "job": index, "script": str(job.script), "error": str(err)}
+            failed += 1
+        try:
+            pool.end()
+        except RuntimeError as err:
+            # A session that will not close blocks every later job.
+            fatal = True
+            failed += len(jobs) - index - 1 + report["ok"]
+            report.update(ok=False, error=f"{report.get('error', '')} {err}; later jobs skipped")
+        emit(report)
+        if fatal:
+            break
+    try:
+        pool.close(quiet=fatal)
+    except RuntimeError:
+        failed += 1
+    emit(
+        {
+            "ok": not failed,
+            "summary": True,
+            "jobs": len(jobs),
+            "failed": failed,
+            "session_inits": pool.opens,
+            "elapsed_ms": round(1000 * (time.perf_counter() - start), 3),
+        }
+    )
+    return failed
 
 
 def main(argv=None, command=None):
@@ -211,13 +364,45 @@ def main(argv=None, command=None):
             action="store_true",
             help="require CUDA terrain, pattern or Boolean generation",
         )
+        parser.add_argument(
+            "--jobs",
+            metavar="FILE",
+            help="run the JSON-lines jobs in FILE (or - for stdin) in this process",
+        )
+        parser.add_argument(
+            "--reuse-session",
+            metavar="N",
+            type=int,
+            default=0,
+            help="with --jobs, share one OptiX session across up to N consecutive jobs",
+        )
     parser.add_argument(
         "--json", action="store_true", help="report timings, device and warnings as JSON"
     )
-    parser.add_argument("--out", "-o", required=True, type=Path, help="destination file")
-    parser.add_argument("script", type=Path, help="input Bob script")
+    parser.add_argument("--out", "-o", type=Path, help="destination file")
+    parser.add_argument("script", type=Path, nargs="?", help="input Bob script")
     args = parser.parse_args(argv)
     args.command = command
+    batch = getattr(args, "jobs", None) is not None
+    if batch:
+        if args.out or args.script:
+            parser.error("--jobs takes its script and out from the job lines")
+        if not 0 <= args.reuse_session <= 1_000_000:
+            parser.error("--reuse-session expects 0 to 1000000")
+    elif getattr(args, "reuse_session", 0):
+        parser.error("--reuse-session needs --jobs")
+    elif args.out is None or args.script is None:
+        parser.error("the following arguments are required: --out/-o, script")
+    if batch:
+        try:
+            if not 0 <= args.device <= 0x7FFFFFFF:
+                raise ValueError("Expected a nonnegative CUDA device index up to 2147483647")
+            if args.size and not re.fullmatch(r"\d+[xX]\d+", args.size):
+                raise ValueError("Use --size WIDTHxHEIGHT")
+            return 1 if run_jobs(args, lambda r: print(json.dumps(r), flush=True)) else 0
+        except JOB_ERRORS as err:
+            print(json.dumps({"ok": False, "error": str(err)}))
+            return 1
     try:
         report = run(args)
     except (

@@ -66,6 +66,16 @@ version. The `native` field of a GPU job's JSON report identifies the executable
   rebuilds geometry and reuses one OptiX session per animation. Frames are
   encoded incrementally. Allow disk space for the complete staged output.
   After encoding, each destination is replaced individually.
+- `--jobs FILE` (or `-`) runs independent renders in one process. Each line is a
+  JSON object with `script` and `out`, and optionally `size`, `spp`, `frames`,
+  `fps`, `no_denoise`, `gpu_model` and `device`. The command-line flags are
+  defaults. Each job prints one JSON line, in file order, then a summary line.
+  A failed job does not stop later ones. `--reuse-session N` shares one OptiX
+  session across up to N consecutive jobs, and is off by default. The session
+  closes after N jobs, on a device change, and after any GPU error. Only the
+  device context persists. Every job re-evaluates and re-renders its own
+  script. `bench_jobs.py` compares cold launches, an in-process batch and
+  reuse on one jobs file.
 - A one-frame PNG keeps its name. A longer sequence writes `shot_0000.png`,
   `shot_0001.png` and so on. Looping GIF uses a shared dithered palette and
   centisecond delays rounded down with a 20 ms minimum. Y4M is full-range
